@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Пульт жестов</title>
+<style>
+*{box-sizing:border-box}
+body{margin:auto;max-width:520px;padding:max(20px,env(safe-area-inset-top)) 18px 26px;background:#121722;color:#f5f7ff;font:16px -apple-system,sans-serif;user-select:none;-webkit-user-select:none}
+header,nav,footer,label{display:flex;align-items:center;justify-content:space-between;gap:10px}
+h1{font-size:24px;letter-spacing:-.7px}
+#status{color:#82f2cd;font-size:14px}
+button{color:inherit;background:#293447;border:0;border-radius:14px;font:600 16px -apple-system,sans-serif;padding:15px 10px;flex:1}
+button:active{opacity:.7}
+button.active,#hold{background:#82f2cd;color:#102620}
+canvas{display:block;width:100%;aspect-ratio:1;border-radius:22px;background:radial-gradient(#d6deed 1px,transparent 1.5px) 0 0/19px 19px,#f8faff}
+canvas,#hold{touch-action:none;-webkit-touch-callout:none}
+p{min-height:42px;font-size:15px;line-height:21px;color:#c0cbe0}
+footer,label{margin-top:14px}
+#hold{padding:21px 8px;flex:2}
+input{width:45%;accent-color:#82f2cd}
+[hidden]{display:none}
+</style>
+<header><h1>Пульт жестов</h1><span id="status">Подключение…</span></header>
+<nav><button id="pad" class="active">Тачпад</button><button id="air">Гироскоп</button></nav>
+<p id="hint">Рисуй пальцем на поле. Отпусти, чтобы распознать жест на Mac.</p>
+<canvas width="800" height="800"></canvas>
+<footer><button id="hold" hidden>Зажми и рисуй</button><button id="clear">Очистить</button></footer>
+<label id="settings" hidden>Чувствительность<input id="gain" type="range" min="0.5" max="3" step="0.1" value="1.4"></label>
+<button id="center" hidden style="width:100%;margin-top:14px">Калибровка</button>
+<script>
+const el = id => document.getElementById(id);
+const canvas = document.querySelector('canvas'), ctx = canvas.getContext('2d');
+const token = location.hash.slice(1);
+let socket, ready = false, gyro = false, pointer = null, retry;
+let origin, cursor = [.5,.5], trail = [], last = 0;
+const clamp = x => Math.max(0, Math.min(1,x));
+
+function connect() {
+    clearTimeout(retry);
+    if (!token) {
+        el('status').textContent = 'Нужен QR-код';
+        el('hint').textContent = 'На Mac нажми «Телефон» и отсканируй QR-код камерой iPhone.';
+        return;
+    }
+    const ws = socket = new WebSocket('wss://' + location.host + '/gestures/ws');
+    ws.onopen = () => ws.send('join ' + token);
+    ws.onmessage = event => {
+        if (ws !== socket) return;
+        ready = event.data === 'ready';
+        el('status').textContent = ready ? 'Mac подключён' : 'Комната недоступна';
+    };
+    ws.onclose = () => {
+        if (ws !== socket) return;
+        ready = false;
+        pointer = null;
+        if (el('status').textContent === 'Комната недоступна') {
+            el('hint').textContent = 'Отключи другой телефон или открой новый QR-код на Mac.';
+            return;
+        }
+        el('status').textContent = 'Переподключение…';
+        retry = setTimeout(connect, 1800);
+    };
+}
+connect();
+function send(kind) {
+    if (ready && socket.readyState === WebSocket.OPEN)
+        socket.send(JSON.stringify([kind,...cursor]));
+}
+function paint() {
+    ctx.clearRect(0,0,800,800);
+    ctx.strokeStyle = '#435ae1';
+    ctx.lineWidth = 12;
+    ctx.lineJoin = ctx.lineCap = 'round';
+    ctx.beginPath();
+    for (const [x,y] of trail) ctx.lineTo(x*800,y*800);
+    ctx.stroke();
+    if (gyro) {
+        ctx.fillStyle = '#107e69';
+        ctx.beginPath();
+        ctx.arc(cursor[0]*800,cursor[1]*800,14,0,2*Math.PI);
+        ctx.fill();
+    }
+}
+function reset() {
+    pointer = null;
+    trail = [];
+    send('clear');
+    paint();
+}
+function move() {
+    if (pointer !== null && performance.now()-last >= 15) {
+        last = performance.now();
+        trail.push(cursor);
+        send('move');
+    }
+    paint();
+}
+function touch(e) {
+    const box = canvas.getBoundingClientRect();
+    cursor = [clamp((e.clientX-box.left)/box.width),clamp((e.clientY-box.top)/box.height)];
+}
+for (const surface of [canvas,el('hold')]) {
+    surface.onpointerdown = e => {
+        if (!ready || pointer !== null || gyro !== (surface === el('hold')) || (gyro && !origin)) return;
+        surface.setPointerCapture(e.pointerId);
+        pointer = e.pointerId;
+        if (!gyro) touch(e);
+        trail = [cursor];
+        send('start');
+        paint();
+    };
+    surface.onpointermove = e => {
+        if (pointer === e.pointerId && !gyro) { touch(e); move(); }
+    };
+    surface.onpointerup = e => {
+        if (pointer !== e.pointerId) return;
+        if (!gyro) touch(e);
+        trail.push(cursor);
+        send('end');
+        pointer = null;
+        paint();
+    };
+    surface.onpointercancel = surface.onlostpointercapture = e => {
+        if (pointer === e.pointerId) reset();
+    };
+}
+el('clear').onclick = reset;
+function mode(useGyro) {
+    gyro = useGyro;
+    el('air').classList.toggle('active',gyro);
+    el('pad').classList.toggle('active',!gyro);
+    for (const id of ['hold','settings','center']) el(id).hidden = !gyro;
+    el('hint').textContent = gyro ? 'Держи iPhone вертикально экраном к себе. Направляй заднюю камеру как указку.' :
+        'Рисуй пальцем на поле. Отпусти, чтобы распознать жест на Mac.';
+    origin = null;
+    cursor = [.5,.5];
+    reset();
+}
+el('pad').onclick = () => mode(false);
+el('air').onclick = async () => {
+    try {
+        if (!window.DeviceOrientationEvent) throw Error();
+        if (DeviceOrientationEvent.requestPermission &&
+            await DeviceOrientationEvent.requestPermission() !== 'granted') throw Error();
+        mode(true);
+        window.addEventListener('deviceorientation',orientation);
+        setTimeout(() => {
+            if (gyro && !origin) el('hint').textContent = 'Нет данных. Подними iPhone вертикально или выбери тачпад.';
+        },2500);
+    } catch {
+        mode(false);
+        el('hint').textContent = 'Разреши доступ к движению в Safari. Тачпад уже доступен.';
+    }
+};
+el('center').onclick = () => {
+    origin = null;
+    reset();
+};
+function orientation(e) {
+    if (!gyro || ![e.alpha,e.beta,e.gamma].every(Number.isFinite)) return;
+    const r = Math.PI/180, a=e.alpha*r, b=e.beta*r, g=e.gamma*r;
+    // Направление задней камеры в мировой системе координат.
+    const yaw = a + Math.atan2(Math.sin(g),Math.sin(b)*Math.cos(g));
+    const pitch = Math.asin(-Math.cos(b)*Math.cos(g));
+    if (!origin) {
+        if (Math.abs(pitch)>1.25) return;
+        origin = [yaw,pitch];
+        cursor = [.5,.5];
+    }
+    const delta = origin[0]-yaw;
+    const gain = Number(el('gain').value);
+    const x = .5 + gain*Math.atan2(Math.sin(delta),Math.cos(delta));
+    const y = .5 + gain*(origin[1]-pitch);
+    cursor = [clamp(cursor[0]*.55+x*.45),clamp(cursor[1]*.55+y*.45)];
+    move();
+}
+document.onvisibilitychange = () => {
+    if (document.hidden && pointer !== null) reset();
+    if (!document.hidden && socket && socket.readyState === WebSocket.CLOSED) connect();
+};
+</script>
+</html>

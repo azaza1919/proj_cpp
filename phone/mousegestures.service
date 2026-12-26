@@ -1,0 +1,17 @@
+[Unit]
+Description=MouseGestures phone relay
+After=network.target
+
+[Service]
+DynamicUser=yes
+WorkingDirectory=/opt/mousegestures
+ExecStart=/opt/mousegestures/venv/bin/python server.py
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target
